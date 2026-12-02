@@ -3,39 +3,31 @@ from rich.text import Text
 from rich.console import Console
 from rich.progress import BarColumn, Progress, TextColumn
 import time
-import wmi
+import platform
+import subprocess
 
 
 class Disk:
     def __init__(self) -> None:
-        # 1. Sabit olan disk listesini SADECE BİR KEZ alıyoruz
-        self.partitions = [p for p in psutil.disk_partitions() if p.fstype and 'cdrom' not in p.opts]
-
-        # 2. İlk IO verilerini al
         self._last_io = psutil.disk_io_counters()
         self._last_time = time.time()
-        self.current_io = self._last_io # İlk başta boş kalmasın
-
-        # WMI bağlantısını bir kez kur (Yorum satırını açarsan diye hazır dursun)
-        try:
-            self._wmi_conn = wmi.WMI()
-        except:
-            self._wmi_conn = None
-
-
-    def d_update(self):
-        self.current_io = psutil.disk_io_counters()
 
     def disk_usage(self):
-            text = Text()
-            # ARTIK SORGULAMA YOK: Hafızadaki self.partitions listesini kullanıyoruz
-            for part in self.partitions:
-                try:
-                    usage = psutil.disk_usage(part.mountpoint)
-                    text.append(f"Disk {part.mountpoint} : {usage.percent}% Dolu\n", style="bold green")
-                except:
-                    continue
-            return text
+        text = Text()
+
+        for part in psutil.disk_partitions():
+            if not part.fstype:
+                continue
+
+            usage = psutil.disk_usage(part.mountpoint)
+
+            text.append(f"Disk : {part.mountpoint}\n", style="bold green")
+            text.append(f"Toplam : {usage.total / (1024**3):.1f} GB\n")
+            text.append(f"Kullanılan : {usage.used / (1024**3):.1f} GB\n")
+            text.append(f"Boş : {usage.free / (1024**3):.1f} GB\n")
+            text.append("-" * 40 + "\n", style="dim")
+
+        return text
 
     def disk_usage_progressbar(self):
         progress = Progress(
@@ -61,17 +53,16 @@ class Disk:
 
         return progress
 
-
     def disk_io_info(self):
-        io = self.current_io
-        disk_text = Text()
-        disk_text.append(f"Read Bytes  : {io.read_bytes / (1024 ** 3):.4f} GB\n", style="bold green")
-        disk_text.append(f"Write Bytes : {io.write_bytes / (1024 ** 3):.4f} GB\n", style="orange1")
-        disk_text.append(f"Read Count  : {io.read_count}\n", style="cyan")
-        disk_text.append(f"Write Count : {io.write_count}\n", style="cyan")
-        return disk_text
+	    text = Text()
+	    io = psutil.disk_io_counters()
 
+	    text.append(f"Read Bytes  : {io.read_bytes / (1024 ** 3):.4f} GB\n", style="bold green")
+	    text.append(f"Write Bytes : {io.write_bytes / (1024 ** 3):.4f} GB\n", style="orange1")
+	    text.append(f"Read Count  : {io.read_count}\n", style="cyan")
+	    text.append(f"Write Count : {io.write_count}\n", style="cyan")
 
+	    return text
 
 
     def disk_partitions_info(self):
@@ -89,45 +80,71 @@ class Disk:
 
 
     def disk_io_speed(self):
-            now = time.time()
-            io = self.current_io # d_update'den gelen taze veri
-            dt = now - self._last_time
+        now = time.time()
+        io = psutil.disk_io_counters()
 
-            if dt < 0.1: # Çok hızlı döngülerde hesaplama yapma, bekle
-                return Text("...")
+        dt = now - self._last_time
+        if dt == 0:
+            return Text("IO hesaplanıyor...\n")
 
-            # Hız hesaplama
-            r_speed = (io.read_bytes - self._last_io.read_bytes) / dt / (1024**2)
-            w_speed = (io.write_bytes - self._last_io.write_bytes) / dt / (1024**2)
+        read_speed = (io.read_bytes - self._last_io.read_bytes) / dt / (1024**2)
+        write_speed = (io.write_bytes - self._last_io.write_bytes) / dt / (1024**2)
 
-            # Bir sonraki tur için verileri sakla
-            self._last_io = io
-            self._last_time = now
+        self._last_io = io
+        self._last_time = now
 
-            text = Text()
-            text.append(f"Okuma: {r_speed:>6.2f} MB/s\n", style="bold green")
-            text.append(f"Yazma: {w_speed:>6.2f} MB/s\n", style="bold orange1")
-            return text
-
-
-
-
-
-
-    """def disk_health_wmi(self):
-        c = wmi.WMI()
         text = Text()
+        text.append(f"Okuma Hızı : {read_speed:.2f} MB/s\n", style="green")
+        text.append(f"Yazma Hızı : {write_speed:.2f} MB/s\n", style="orange1")
+        return text
 
-        for disk in c.Win32_DiskDrive():
-            text.append(f"Disk: {disk.Model}\n", style="bold green")
-            status = disk.Status
-            text.append(f"Status: {status}\n")
-            text.append("-" * 30 + "\n", style="dim")
+
+
+  
+
+
+    def disk_health(self):
+        text = Text()
+        system = platform.system()
+
+        if system == "Windows":
+            try:
+                import wmi
+
+                c = wmi.WMI()
+
+                for disk in c.Win32_DiskDrive():
+                    text.append(f"Disk: {disk.Model}\n", style="bold green")
+                    text.append(f"Status: {disk.Status}\n")
+                    text.append("-" * 30 + "\n", style="dim")
+
+            except Exception as e:
+                text.append(f"Disk health error: {e}", style="red")
+
+        elif system == "Linux":
+            try:
+                result = subprocess.run(
+                    ["lsblk", "-d", "-o", "NAME,MODEL,SIZE"],
+                    capture_output=True,
+                    text=True,
+                    check=True
+                )
+
+                text.append("Disk Bilgileri\n", style="bold green")
+                text.append(result.stdout)
+
+            except Exception as e:
+                text.append(f"Disk bilgisi alınamadı: {e}", style="red")
+
+        else:
+            text.append(f"Desteklenmeyen işletim sistemi: {system}", style="red")
 
         return text
-"""
+
+
 
 if __name__ == "__main__":
     disk = Disk()
     disk.disk_usage()
     disk.disk_io_info()
+

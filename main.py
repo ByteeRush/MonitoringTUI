@@ -1,20 +1,18 @@
+import locale
 import platform
+import subprocess
 import threading
 import time
-import subprocess
-from datetime import datetime
-import sys
 import keyboard
-import psutil
-from rich.align import Align
+from rich import box
 from rich.console import Console, Group
 from rich.layout import Layout
 from rich.live import Live
 from rich.panel import Panel
-from rich.progress import BarColumn, Progress, TextColumn
-from rich.text import Text
 from rich.prompt import Prompt
+from rich.rule import Rule
 from rich.spinner import Spinner
+from rich.text import Text
 
 # -----------------------------
 from SYSTEMINFOMODULE.cpu_info import CPU
@@ -27,412 +25,722 @@ from SYSTEMINFOMODULE.sysinfo import Sysinfo
 
 class System:
     def __init__(self) -> None:
-
         keyboard.add_hotkey("1", self.toggle_network_info)
         keyboard.add_hotkey("2", self.toogle_all_process_info)
-        keyboard.add_hotkey("i",self.toogle_input)
+        keyboard.add_hotkey("i", self.toogle_input)
+
         self.input = False
         self.show_network_info = False
         self.all_process_info = False
         self.show_sysinfo = False
-        self.panel_size = 0
-        self.panel_ratio = 0
         self.system = platform.system()
+
         self.proc = Process()
         self.cpu = CPU()
         self.ram = RAM()
         self.disk = Disk()
         self.network = Network()
         self.sysinfo = Sysinfo()
-        self.speedtest = False
+
+        self._speedtest_started = False
+        self._speedtest_lock = threading.Lock()
+        self._speedtest_renderable = Text("Speedtest bekleniyor...", style="dim tan")
+
+        self._cycle_state: dict[str, tuple[float, int]] = {}
+        self._render_cache: dict[str, tuple[float, object]] = {}
+        self._last_sys_update = 0.0
+        self._last_cmd_panel: Panel | None = None
+
         self.console = Console(
             color_system="truecolor",
             force_terminal=True,
             emoji=True,
             highlight=False,
             soft_wrap=True,
-            record=False,)
+            record=False,
+        )
         self.prompt = Prompt()
-        self.built_layout()  # Layout Bir Kez Oluşturulmalı
+        self.layout = Layout(name="root")
+        self.built_layout()
 
-    # Toogle Function Start
-    def toggle_network_info(self):
+    def _cached_panel(
+        self,
+        cache_key: str,
+        ttl: float,
+        builder,
+        title: str,
+        border: str = "gold1",
+        subtitle: str | None = None,
+        padding: tuple[int, int] = (0, 1),
+    ) -> Panel:
+        now = time.monotonic()
+        cached = self._render_cache.get(cache_key)
+        if cached is not None and (now - cached[0]) < ttl:
+            renderable = cached[1]
+        else:
+            renderable = builder()
+            self._render_cache[cache_key] = (now, renderable)
+
+        return Panel(
+            renderable,
+            title=f"[bold {border}]◈ {title} ◈[/]",
+            subtitle=f"[dim tan]{subtitle}[/]" if subtitle else None,
+            title_align="left",
+            subtitle_align="right",
+            box=box.SQUARE,
+            border_style=border,
+            padding=padding,
+        )
+
+    def _panel(
+        self,
+        renderable,
+        title: str,
+        border: str = "gold1",
+        subtitle: str | None = None,
+        padding: tuple[int, int] = (0, 1),
+    ) -> Panel:
+        return Panel(
+            renderable,
+            title=f"[bold {border}]◈ {title} ◈[/]",
+            subtitle=f"[dim tan]{subtitle}[/]" if subtitle else None,
+            title_align="left",
+            subtitle_align="right",
+            box=box.SQUARE,
+            border_style=border,
+            padding=padding,
+        )
+
+    def _section(self, label: str, style: str = "dim tan") -> Rule:
+        return Rule(title=f"[{style}]░░ {label} ░░[/]", style=style)
+
+    def _cycle_view(self, key: str, interval: float, items: list[tuple[str, object]]) -> tuple[str, object, int]:
+        now = time.monotonic()
+        if key not in self._cycle_state:
+            self._cycle_state[key] = (now, 0)
+
+        last_t, idx = self._cycle_state[key]
+        if now - last_t >= interval:
+            last_t = now
+            idx = (idx + 1) % max(1, len(items))
+            self._cycle_state[key] = (last_t, idx)
+
+        label, renderable = items[idx]
+        left = max(0, int(interval - (now - last_t)))
+        return label, renderable, left
+
+    # Toggle Functions
+    def toggle_network_info(self) -> None:
         self.show_network_info = not self.show_network_info
-        self.speedtest = False  # Her n Harfine Bastığımda Girip Çıktığımda Birr Daha Speed Test Yapsın
-
-    def toogle_all_process_info(self):
-        self.all_process_info = not self.all_process_info
-
-    def toogle_input(self):
-        self.input = not self.input
-    # Toogle Functio End
-
-    # Layout Design Function  Toogle a Göre Düzemlenmeli
-    def built_layout(self):
-
-        # Advance Info Layoput Desıgn Function
         if self.show_network_info:
-            self.layout = Layout(name="network_panel")
-            self.layout["network_panel"].split(
+            self.all_process_info = False
+            self._trigger_speedtest_async()
+        self._render_cache.clear()
+
+    def toogle_all_process_info(self) -> None:
+        self.all_process_info = not self.all_process_info
+        if self.all_process_info:
+            self.show_network_info = False
+        self._render_cache.clear()
+
+    def toogle_input(self) -> None:
+        if not self.input:
+            self.input = True
+
+    def _trigger_speedtest_async(self) -> None:
+        with self._speedtest_lock:
+            if self._speedtest_started or not hasattr(self.network, "start_speedtest"):
+                return
+            self._speedtest_started = True
+            self._speedtest_renderable = Text("Speedtest çalışıyor...", style="bold gold1")
+
+        def _worker() -> None:
+            try:
+                self.network.start_speedtest()
+                res = getattr(self.network, "speedtest_result", None)
+                with self._speedtest_lock:
+                    self._speedtest_renderable = (
+                        res if res is not None else Text("Speedtest tamamlandı.", style="chartreuse3")
+                    )
+            except Exception as exc:
+                with self._speedtest_lock:
+                    self._speedtest_renderable = Text(f"Speedtest N/A: {exc}", style="orange1")
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _apply_cmd_panel(self) -> None:
+        cmd_slot = self.layout.get("cmd_panel")
+        if not cmd_slot:
+            return
+
+        if self._last_cmd_panel is not None:
+            cmd_slot.update(self._last_cmd_panel)
+        else:
+            spinner = Spinner(
+                "dots",
+                text=" [bold gold1]HOLO-CMD >:[/] [dim tan]Komut girmek için [bold chartreuse3]i[/] basın...[/]",
+            )
+            cmd_slot.update(
+                self._panel(
+                    spinner,
+                    title="KOMUT TERMİNALİ // BEKLEMEDE",
+                    border="gold1",
+                    subtitle="cmd <komut> • exit",
+                    padding=(0, 1),
+                )
+            )
+
+    # Layout Design Function
+    def built_layout(self) -> None:
+        if self.show_network_info:
+            self.layout.split(
                 Layout(name="net_header", size=3),
                 Layout(name="net_body"),
                 Layout(name="net_footer", size=3),
             )
-
             self.layout["net_body"].split_row(
                 Layout(name="network_panel_one", ratio=2),
-                Layout(name="network_panel_two", ratio=2),
-                Layout(name="network_process_panel", ratio=5),
+                Layout(name="network_panel_two", ratio=3),
+                Layout(name="network_process_panel", ratio=4),
             )
-
             self.layout["network_panel_two"].split_column(
-                Layout(name="io_info", ratio=self.panel_ratio + 1),
-                Layout(name="network_speed", ratio=self.panel_ratio + 1),
-                Layout(name="network_speed_test", ratio=self.panel_ratio + 1),
-                Layout(name="open_network_info", ratio=self.panel_ratio + 2),
+                Layout(name="net_metrics_top", ratio=1),
+                Layout(name="net_metrics_bottom", ratio=1),
             )
-#----------------------------------------------------------------------------------------------
+
         elif self.all_process_info:
-            self.layout = Layout(name="processing_panel")
-            self.layout["processing_panel"].split_column(
-                Layout(name="proc_main1", ratio=1),
-                Layout(name="proc_main2", ratio=1),
+            self.layout.split_column(
+                Layout(name="proc_top", ratio=1),
+                Layout(name="proc_bottom", ratio=1),
             )
-
-            self.layout["proc_main1"].split(
-                Layout(name="proc_sub_main1", ratio=1),
+            self.layout["proc_top"].split_row(
+                Layout(name="basic_proc", ratio=1),
+                Layout(name="cpu_proc", ratio=1),
+            )
+            self.layout["proc_bottom"].split_row(
+                Layout(name="ram", ratio=1),
                 Layout(name="proc_sub_main2", ratio=1),
+                Layout(name="network", ratio=1),
             )
 
-            self.layout["proc_sub_main1"].split_row(
-                Layout(name="basic_proc", ratio=1), Layout(name="cpu_proc", ratio=1)
-            )
-
-            self.layout["proc_main2"].split(
-                Layout(name="ram", ratio=1), Layout(name="network", ratio=1)
-            )
-#----------------------------------------------------------------------------------------------
-        # System Info Layout Design Function
         else:
-            self.layout = Layout(name="sysinfo_panel")
-            self.layout["sysinfo_panel"].split(
-                Layout(name="header", size=6),
+            self.layout.split(
+                Layout(name="header", size=4),
                 Layout(name="sysinfo_body"),
                 Layout(name="footer", size=3),
             )
-
             self.layout["sysinfo_body"].split_row(
-                Layout(name="cpu_panel", ratio=1),
-                Layout(name="ram_panel", ratio=1),
-                Layout(name="disk_panel", ratio=1),
+                Layout(name="left_stack", ratio=2),
                 Layout(name="cmd_panel", ratio=2),
-
-
+                Layout(name="right_stack", ratio=3),
             )
-            self.layout["cpu_panel"].split_column(
-                Layout(name="cpu_avg", size=self.panel_size + 3),
-                Layout(name="thermal", size=self.panel_size + 3),
-                Layout(name="freq", size=self.panel_size + 5),
-                Layout(name="times", size=self.panel_size + 5),
-                Layout(name="cpu_stats", size=self.panel_size + 8),
-                Layout(name="core_usage", ratio=self.panel_ratio + 3),
+            self.layout["left_stack"].split_column(
+                Layout(name="ram_block", ratio=1),
+                Layout(name="disk_block", ratio=1),
+            )
+            self.layout["right_stack"].split_column(
+                Layout(name="cpu_block", ratio=3),
+                Layout(name="net_sys_block", ratio=2),
             )
 
-            self.layout["ram_panel"].split_column(
-                Layout(name="ram_usage", size=self.panel_size + 8),
-                Layout(name="network_avg_info",size=self.panel_size + 4),
-                Layout(name="network_speed_in",size=self.panel_size + 4),
-                Layout(name="network_speed_out",size=self.panel_size + 5),
-                Layout(name="process_using",ratio=self.panel_ratio + 1),
-            )
-            self.layout["disk_panel"].split_column(
-                Layout(name="progressbar_using", size=self.panel_size + 10),
-                Layout(name="disk_io_info", size=self.panel_size + 10),
-                Layout(name="disk_speed", size=self.panel_size + 8),
-                #Layout(name="disk_health", ratio=self.panel_ratio + 3),
-                #Layout(name="disk_info", ratio=self.panel_ratio + 4),
-                Layout(name="disk_usage",size=self.panel_size + 10),
-                Layout(name="general_info",ratio=self.panel_ratio + 1),
-            )
-            spinner = Spinner("dots",text=" Enter The Command For Processing!")
-            self.layout["cmd_panel"].update(Panel(spinner))
+            self._apply_cmd_panel()
 
+    # Process Mode Panels
+    def main_process_layout(self) -> None:
+        self.layout["basic_proc"].update(
+            self._cached_panel("proc_basic", 1.0, self.proc.print_main_process, "TEMEL İŞLEMLER // PROC", "gold1")
+        )
 
+    def cpu_process_layout(self) -> None:
+        self.layout["cpu_proc"].update(
+            self._cached_panel("proc_cpu", 1.0, self.proc.print_cpu_process, "CPU İŞLEMLERİ // PROC", "chartreuse3")
+        )
 
-    def main_process_layout(self):
-        self.layout["basic_proc"].update(Panel(self.proc.print_main_process()))
+    def sys_process_layout(self) -> None:
+        self.layout["proc_sub_main2"].update(
+            self._cached_panel("proc_sys", 1.0, self.proc.print_system_process, "SİSTEM İŞLEMLERİ // SYS", "orange1")
+        )
 
-    def cpu_process_layout(self):
-        self.layout["cpu_proc"].update(Panel(self.proc.print_cpu_process()))
+    def ram_process_layout(self) -> None:
+        self.layout["ram"].update(
+            self._cached_panel("proc_ram", 1.0, self.proc.print_ram_process, "BELLEK İŞLEMLERİ // RAM", "chartreuse3")
+        )
 
-    def sys_process_layout(self):
-        self.layout["proc_sub_main2"].update(Panel(self.proc.print_system_process()))
+    def network_process_layout(self) -> None:
+        self.layout["network"].update(
+            self._cached_panel("proc_net", 1.0, self.proc.print_network_process, "AĞ İŞLEMLERİ // NET", "gold1")
+        )
 
-    def ram_process_layout(self):
-        self.layout["ram"].update(Panel(self.proc.print_ram_process()))
-
-    def network_process_layout(self):
-        self.layout["network"].update(Panel(self.proc.print_network_process()))
-
-    # Netwrok Function Start
-    def network_header(self):
+    # Network Mode Panels
+    def network_header(self) -> None:
         self.layout["net_header"].update(
-            Panel(Text("Advance Network Monitoring"), style="cyan")
+            self._panel(
+                Text("SYSINFO V6 // GELİŞMİŞ AĞ İZLEME", style="bold gold1"),
+                "AĞ MODU // AKTİF",
+                "chartreuse3",
+                subtitle=f"{self.system} • {time.strftime('%H:%M:%S')}",
+            )
         )
 
-    def network_body_b1(self):
+    def network_body_b1(self) -> None:
+        def _build() -> Group:
+            sub_label, view, left = self._cycle_view(
+                "net_left_info",
+                16.0,
+                [
+                    (
+                        "HOST & IPV4",
+                        Group(
+                            self.network.host_info(),
+                            self._section("IPV4"),
+                            self.network.info_ipv4(),
+                        ),
+                    ),
+                    (
+                        "ARAYÜZLER & IPV6",
+                        Group(
+                            self.network.net_info2(),
+                            self._section("IPV6"),
+                            self.network.info_ipv6(),
+                        ),
+                    ),
+                ],
+            )
+            return Group(Text(f"[{sub_label} • {left}s]", style="dim tan"), view)
+
         self.layout["network_panel_one"].update(
-            Panel(self.network.first_panel_network_info(), title="Network Overview")
+            self._cached_panel("net_b1", 0.75, _build, "AĞ ÖZETİ // IFACE", "chartreuse3")
         )
 
-    def network_body_b2(self):
-        self.layout["io_info"].update(
-            Panel(self.network.upload_and_download_info(), title="Network I/O")
+    def network_body_b2(self) -> None:
+        def _build_top() -> Group:
+            return Group(
+                self.network.upload_and_download_info(),
+                self._section("ANLIK HIZ"),
+                self.network.network_speed_in(),
+            )
+
+        self.layout["net_metrics_top"].update(
+            self._cached_panel("net_top", 0.75, _build_top, "TRAFİK & HIZ // TX-RX", "gold1", "LIVE")
         )
 
-        self.layout["network_speed"].update(
-            Panel(self.network.network_speed_in(), title="Network Speed")
+        with self._speedtest_lock:
+            st_view = self._speedtest_renderable
+
+        def _build_bottom() -> Group:
+            return Group(
+                st_view,
+                self._section("KONUM & ISP"),
+                self.network.print_open_public_info(),
+            )
+
+        self.layout["net_metrics_bottom"].update(
+            self._cached_panel("net_bottom", 1.0, _build_bottom, "SPEEDTEST & BAĞLANTI // NET", "orange1", "GEO/BENCH")
         )
 
-        if not self.speedtest:
-            self.network.start_speedtest()
-            self.speedtest = True
-
-        self.layout["network_speed_test"].update(
-            Panel(self.network.speedtest_result, title="Speed Test")
+    def network_body_b3(self) -> None:
+        self.layout["network_process_panel"].update(
+            self._cached_panel("net_b3", 1.0, self.network.print_it, "AĞ BAĞLANTILARI // SOCKETS", "gold1", "TCP/UDP")
         )
 
-        self.layout["open_network_info"].update(
-            Panel(self.network.print_open_public_info(), title="Speed Test")
+    def network_footer(self) -> None:
+        self.layout["net_footer"].update(
+            Panel(
+                f"[bold gold1]NET-CMD >:[/] [dim tan][1] Ana/Ağ Çıkış • [2] Süreçler • [i] Komut • Saat: {time.strftime('%H:%M:%S')}[/]",
+                title="[bold gold1]◈ AĞ İZLEME // AKTİF ◈[/]",
+                box=box.SQUARE,
+                border_style="gold1",
+                padding=(0, 1),
+            )
         )
 
-    def network_body_b3(self):
-        self.layout["network_process_panel"].update(Panel(self.network.print_it()))
-
-    def network_footer(self):
-        self.layout["net_footer"].update(Panel(time.strftime("%H:%M:%S"), style="cyan"))
-
-    # Network Function End
-
-
-
-#--------------------------------------------------------------------------------------------
-    # SytemInfo Layout Start
+    # Sysinfo Mode Panels
     def sysinfo_header(self) -> None:
         self.layout["header"].update(
-            Panel(self.sysinfo.get_header_text(), style="red")
-        )
-
-    def sysinfo_body_b1(self):
-        self.layout["cpu_avg"].update(
-            Panel(self.cpu.progress_cpu_info(), title="CPU AVG")
-        )
-
-        self.layout["core_usage"].update(
-            Panel(self.cpu.all_core(), title="Core Usage", padding=(1, 0))
-        )
-
-        self.layout["thermal"].update(
-            Panel(self.cpu.thermal_state(), title="Thermal State")
-        )
-
-        self.layout["freq"].update(Panel(self.cpu.freq_info(), title="CPU Frequency"))
-
-        self.layout["times"].update(Panel(self.cpu.cpu_times_info(), title="CPU Times"))
-
-        self.layout["cpu_stats"].update(
-            Panel(self.cpu.cpu_stats_info(), title="CPU Stats")
-        )
-
-    def sysinfo_body_b2(self):
-        self.layout["ram_usage"].update(
-            Panel(self.ram.ram_usage_info(), title="Ram Usage")
-        )
-
-        self.layout["process_using"].update(
-            Panel(self.ram.ram_process(), title="Process Using")
-        )
-
-    def sysinfo_body_b3(self):
-        self.layout["disk_usage"].update(
-            Panel(self.disk.disk_usage(), title="All Disk Usage")
-        )
-
-        self.layout["progressbar_using"].update(
-            Panel(self.disk.disk_usage_progressbar(), title="Disk Usage")
-        )
-
-        self.layout["disk_io_info"].update(
-            Panel(self.disk.disk_io_info(), title="IO Info")
-        )
-
-        self.layout["disk_speed"].update(
-            Panel(self.disk.disk_io_speed(), title="Disk Partition Info")
-        )
-
-        #self.layout["disk_info"].update(Panel(self.disk.disk_partitions_info(), title="Disk Partition Info"))
-
-
-
-    def sysinfo_body_b4(self):
-        self.layout["disk_usage"].update(
-            Panel(self.disk.disk_usage(), title="All Disk Usage")
-        )
-
-        self.layout['general_info'].update(Panel(self.sysinfo.all_info()))
-
-        self.layout["network_avg_info"].update(
-            Panel(
-                self.network.upload_and_download_info(), title="Avg Download And Upload"
+            self._cached_panel(
+                "sys_hdr",
+                1.0,
+                self.sysinfo.get_header_text,
+                "SYSINFO V6 // HOLO-TELEMETRİ",
+                "gold1",
+                subtitle=f"{self.system} • {time.strftime('%H:%M:%S')}",
             )
         )
 
-        self.layout["network_speed_in"].update(
-            Panel(self.network.network_speed_in(), title="Network Speed")
+    def sysinfo_cpu_block(self) -> None:
+        def _build() -> tuple[str, int, Group]:
+            sub_label, view, left = self._cycle_view(
+                "cpu_block",
+                18.0,
+                [
+                    (
+                        "GENEL & ÇEKİRDEK",
+                        Group(
+                            self.cpu.progress_cpu_info(),
+                            self._section("ÇEKİRDEKLER"),
+                            self.cpu.all_core(),
+                        ),
+                    ),
+                    (
+                        "ISI & FREKANS",
+                        Group(
+                            self.cpu.progress_cpu_info(),
+                            self._section("TERMAL & SAAT"),
+                            self.cpu.thermal_state(),
+                            self.cpu.freq_info(),
+                        ),
+                    ),
+                    (
+                        "ZAMAN & İSTATİSTİK",
+                        Group(
+                            self.cpu.progress_cpu_info(),
+                            self._section("CPU TIMES & STATS"),
+                            self.cpu.cpu_times_info(),
+                            self.cpu.cpu_stats_info(),
+                        ),
+                    ),
+                ],
+            )
+            return sub_label, left, view
+
+        now = time.monotonic()
+        cached = self._render_cache.get("cpu_block_data")
+        if cached is not None and (now - cached[0]) < 0.6:
+            sub_label, left, view = cached[1]
+        else:
+            sub_label, left, view = _build()
+            self._render_cache["cpu_block_data"] = (now, (sub_label, left, view))
+
+        self.layout["cpu_block"].update(
+            self._panel(view, f"CPU // {sub_label}", "gold1", f"{left}s")
         )
 
-        if not self.speedtest:
-            self.network.start_speedtest()
-            self.speedtest = True
+    def sysinfo_ram_block(self) -> None:
+        def _build() -> tuple[str, int, object]:
+            sub_label, view, left = self._cycle_view(
+                "ram_block",
+                16.0,
+                [
+                    (
+                        "RAM & SÜREÇLER",
+                        Group(
+                            self.ram.ram_usage_info(),
+                            self._section("SÜREÇLER"),
+                            self.ram.ram_process(),
+                        ),
+                    ),
+                    (
+                        "SÜREÇ TABLOSU",
+                        self.ram.ram_process(),
+                    ),
+                ],
+            )
+            return sub_label, left, view
 
-        self.layout["network_speed_out"].update(
-            Panel(self.network.speedtest_result, title="Speed Test")
+        now = time.monotonic()
+        cached = self._render_cache.get("ram_block_data")
+        if cached is not None and (now - cached[0]) < 0.75:
+            sub_label, left, view = cached[1]
+        else:
+            sub_label, left, view = _build()
+            self._render_cache["ram_block_data"] = (now, (sub_label, left, view))
+
+        self.layout["ram_block"].update(
+            self._panel(view, f"RAM // {sub_label}", "chartreuse3", f"{left}s")
         )
 
+    def sysinfo_disk_block(self) -> None:
+        def _build() -> tuple[str, int, Group]:
+            sub_label, view, left = self._cycle_view(
+                "disk_block",
+                18.0,
+                [
+                    (
+                        "BAR & HIZ",
+                        Group(
+                            self.disk.disk_usage_progressbar(),
+                            self._section("I/O HIZ"),
+                            self.disk.disk_io_speed(),
+                        ),
+                    ),
+                    (
+                        "I/O & BÖLÜMLER",
+                        Group(
+                            self.disk.disk_io_info(),
+                            self._section("BÖLÜMLER"),
+                            self.disk.disk_usage(),
+                        ),
+                    ),
+                ],
+            )
+            return sub_label, left, view
 
-    def sysinfo_footer(self):
-        text = "Enter (i) For Input"
-        self.layout['footer'].update(Panel(text,style="green"))
+        now = time.monotonic()
+        cached = self._render_cache.get("disk_block_data")
+        if cached is not None and (now - cached[0]) < 0.75:
+            sub_label, left, view = cached[1]
+        else:
+            sub_label, left, view = _build()
+            self._render_cache["disk_block_data"] = (now, (sub_label, left, view))
 
-#-------------------------------------------------------------------------------------------------------------------------------------------------------
-    # System Info Layout End
+        self.layout["disk_block"].update(
+            self._panel(view, f"DİSK // {sub_label}", "chartreuse3", f"{left}s")
+        )
 
+    def sysinfo_net_sys_block(self) -> None:
+        with self._speedtest_lock:
+            st_view = self._speedtest_renderable
 
-    def run(self):
-            current_mode = -1
-            with Live(self.layout,console=self.console,refresh_per_second=4,screen=True) as live:
-                while True:
-                    # 1. Mod Belirleme
-                    #
-                    if self.input:
-                        live.stop()  # Ekranı dondur (Rich kontrolü bıraksın)
+        def _build() -> tuple[str, int, Group]:
+            sub_label, view, left = self._cycle_view(
+                "net_sys_block",
+                16.0,
+                [
+                    (
+                        "SİSTEM & TRAFİK",
+                        Group(
+                            self.sysinfo.all_info(),
+                            self._section("AĞ TRAFİĞİ"),
+                            self.network.upload_and_download_info(),
+                            self.network.network_speed_in(),
+                        ),
+                    ),
+                    (
+                        "SPEEDTEST & SİSTEM",
+                        Group(
+                            st_view,
+                            self._section("SİSTEM"),
+                            self.sysinfo.all_info(),
+                        ),
+                    ),
+                ],
+            )
+            return sub_label, left, view
 
-                        # 1. Paneli giriş için boşalt (Yeşil çerçeve hazır)
-                        self.layout['footer'].update(Panel("", style="green", title="Enter Command"))
+        now = time.monotonic()
+        cached = self._render_cache.get("net_sys_block_data")
+        if cached is not None and (now - cached[0]) < 0.75:
+            sub_label, left, view = cached[1]
+        else:
+            sub_label, left, view = _build()
+            self._render_cache["net_sys_block_data"] = (now, (sub_label, left, view))
 
-                        # 2. Mevcut tabloyu ekrana son kez bas (Görüntü sabit kalsın)
-                        self.console.print(self.layout)
+        self.layout["net_sys_block"].update(
+            self._panel(view, f"SİSTEM & AĞ // {sub_label}", "gold1", f"{left}s")
+        )
 
-                        # 3. HİLE: İmleci 2 satır yukarı, panelin tam içine zıplat
-                        # 2A (2 satır yukarı), 3A (3 satır yukarı) - Panele göre dene
-                        self.console.print("\033[2A", end="")
+    def sysinfo_footer(self) -> None:
+        self.layout["footer"].update(
+            Panel(
+                "[bold gold1]HOLO-CMD >:[/] [dim tan][i] Komut gir • [1] Ağ • [2] Süreçler • 'exit' Çıkış[/]",
+                title="[bold gold1]◈ KOMUT GIRISI // AKTIF ◈[/]",
+                box=box.SQUARE,
+                border_style="gold1",
+                padding=(0, 1),
+            )
+        )
 
-                        # 4. Girişi al (İmleç artık panelin içinde yanıp sönecek)
-                        message = self.prompt.ask(" [bold cyan]  />[/]")
+    def run(self) -> None:
+        current_mode = -1
+        encoding = locale.getpreferredencoding(False) or "utf-8"
 
-                        # 5. Sonucu panele yazdır
-                        self.layout['footer'].update(Panel(f"Son Komut: {message}", style="red"))
+        def _format_cmd_panel(
+            body_text: str,
+            title: str,
+            border: str,
+            meta: str,
+            prefix_lines: bool = False,
+        ) -> Panel:
+            header = Text.from_markup(f"[bold {border}]▶ {meta}[/]\n[dim tan]{'─' * 28}[/]\n")
 
-                        # 6. Kontroller ve Çıkış
-                        if message.startswith("exit"):
-                            break
+            if prefix_lines:
+                formatted_lines = [
+                    f"[bold {border}]>[/] [bold white]{ln}[/]"
+                    for ln in body_text.splitlines()
+                ]
+                content = Text.from_markup("\n".join(formatted_lines), overflow="fold")
+            else:
+                content = Text(body_text, style=f"bold {border}", overflow="fold")
 
-                        if message.startswith("cmd"):
+            return self._panel(
+                Group(header, content),
+                title=title,
+                border=border,
+                subtitle="HOLO-SHELL",
+                padding=(0, 1),
+            )
+
+        with Live(self.layout, console=self.console, refresh_per_second=6, screen=True) as live:
+            while True:
+                if self.input:
+                    keyboard.unhook_all()
+                    live.stop()
+                    self.console.clear()
+                    self.console.print(
+                        Panel(
+                            "[bold gold1]HOLO-CMD >:[/] [dim tan]Komut girin (örn: cmd ls veya cmd ping -c 4 8.8.8.8)...[/]",
+                            title="[bold gold1]◈ KOMUT GIRISI // AKTIF ◈[/]",
+                            box=box.SQUARE,
+                            border_style="gold1",
+                        )
+                    )
+                    raw_msg = self.prompt.ask(" [bold gold1]  />[/]")
+                    message = (raw_msg or "").strip()
+                    if message.lower().startswith("icmd"):
+                        message = message[1:].strip()
+
+                    if message.lower() == "exit":
+                        break
+
+                    if message.lower().startswith("cmd"):
+                        parts = message.split(maxsplit=1)
+                        if len(parts) < 2 or not parts[1].strip():
+                            self._last_cmd_panel = _format_cmd_panel(
+                                "Kullanım: cmd <komut>\nÖrnek: cmd ls -la",
+                                title="KOMUT UYARISI // CMD",
+                                border="orange1",
+                                meta="SYNTAX // EKSIK ARGUMAN",
+                            )
+                        else:
+                            command_str = parts[1].strip()
                             try:
-                                # Mesajı ayır ve komutu al
-                                _, command_str = message.split(maxsplit=1)
-
-                                # Komutu çalıştır ve çıktıyı yakala
-                                # stderr=subprocess.STDOUT hataları da görmeni sağlar
-                                output = subprocess.check_output(
+                                proc = subprocess.run(
                                     command_str,
                                     shell=True,
                                     text=True,
+                                    stdout=subprocess.PIPE,
                                     stderr=subprocess.STDOUT,
-                                    encoding="cp857" # Windows Türkçe karakter desteği
+                                    encoding=encoding,
+                                    errors="replace",
+                                    timeout=6,
                                 )
+                                combined = proc.stdout or ""
+                                lines = [ln.rstrip() for ln in combined.splitlines() if ln.strip()]
+                                shown = lines[-14:]
+                                display_text = "\n".join(shown) if shown else "[BOŞ ÇIKTI]"
 
-                                # Sadece çıktı renkli olsun dediğin için style="bold yellow" veya "cyan" ekledik
-                                # Panelin taşmaması için son 20 satırı alıyoruz
-                                display_text = "\n".join(output.splitlines()[-20:])
-
-                                self.layout["cmd_panel"].update(
-                                    Panel(display_text, title=f"Sonuç: {command_str}", border_style="green", style="bold cyan")
+                                if proc.returncode == 0:
+                                    self._last_cmd_panel = _format_cmd_panel(
+                                        display_text,
+                                        title=f"TERMİNAL // {command_str}",
+                                        border="chartreuse3",
+                                        meta=f"EXIT:0 • {len(shown)} SATIR",
+                                        prefix_lines=True,
+                                    )
+                                else:
+                                    self._last_cmd_panel = _format_cmd_panel(
+                                        display_text,
+                                        title="KOMUT HATASI // ERR",
+                                        border="orange1",
+                                        meta=f"EXIT:{proc.returncode} • HATA",
+                                        prefix_lines=True,
+                                    )
+                            except subprocess.TimeoutExpired as e:
+                                partial = ""
+                                if e.output:
+                                    raw_out = (
+                                        e.output.decode(encoding, errors="replace")
+                                        if isinstance(e.output, bytes)
+                                        else e.output
+                                    )
+                                    p_lines = [ln.rstrip() for ln in raw_out.splitlines() if ln.strip()]
+                                    partial = "\n".join(p_lines[-10:])
+                                msg = partial or "Komut 6 saniyede bitmedi (zaman aşımı)."
+                                self._last_cmd_panel = _format_cmd_panel(
+                                    msg,
+                                    title="ZAMAN AŞIMI // TIMEOUT",
+                                    border="orange1",
+                                    meta="TIMEOUT:6s",
+                                    prefix_lines=True,
                                 )
-
-                            except subprocess.CalledProcessError as e:
-                                # Komut hatalıysa hatayı kırmızı basar
-                                self.layout["cmd_panel"].update(Panel(f"[red]Hata:[/] {e.output}", title="Hata"))
                             except Exception as e:
-                                self.layout["footer"].update(Panel(f"[red]Sistem Hatası: {str(e)}"))
-
-                            # Giriş bittiği için ekranı bir kez tazele ve Live'ı geri başlat
-                            self.console.clear()
-                            self.console.print(self.layout)
-
-
-
-
-                        self.input = False # Döngüden kurtul
-                        live.start() # Tabloları tekrar canlandır
-
-
-
-                    if self.show_network_info:
-                        mode = 1
-                    elif self.all_process_info:
-                        mode = 2
+                                self._last_cmd_panel = _format_cmd_panel(
+                                    f"Sistem Hatası: {e}",
+                                    title="HATA // SYS",
+                                    border="orange1",
+                                    meta="EXCEPTION // SYS",
+                                )
                     else:
-                        mode = 0
+                        self._last_cmd_panel = _format_cmd_panel(
+                            f"Girdi: {message or '(boş)'}\nKomut çalıştırmak için 'cmd <komut>' yazın.",
+                            title="KOMUT BİLGİSİ // HOLO-CMD",
+                            border="gold1",
+                            meta="STANDBY // CMD BEKLENIYOR",
+                        )
 
-                    # 2. İskelet Güncelleme
-                    if mode != current_mode:
-                        self.built_layout()
-                        live.update(self.layout)
-                        current_mode = mode
+                    self.input = False
+                    self._render_cache.clear()
+                    keyboard.add_hotkey("1", self.toggle_network_info)
+                    keyboard.add_hotkey("2", self.toogle_all_process_info)
+                    keyboard.add_hotkey("i", self.toogle_input)
+                    self.built_layout()
+                    self._apply_cmd_panel()
+                    current_mode = 0 if (not self.show_network_info and not self.all_process_info) else (
+                        1 if self.show_network_info else 2
+                    )
+                    live.start()
+                    live.update(self.layout, refresh=True)
 
-                    # 3. İçerik Güncelleme
+                if self.show_network_info:
+                    mode = 1
+                elif self.all_process_info:
+                    mode = 2
+                else:
+                    mode = 0
+
+                if mode != current_mode:
+                    self.built_layout()
+                    live.update(self.layout, refresh=True)
+                    current_mode = mode
+
+                now = time.monotonic()
+                if now - self._last_sys_update >= 0.5:
+                    self._last_sys_update = now
                     try:
                         self.cpu.c_update()
-
-                        if mode == 1:
-                            self.network_header()
-                            self.network_body_b1()
-                            self.network_body_b2()
-                            self.network_body_b3()
-                            # HATA ÖNLEYİCİ KONTROL: .get() kullanıyoruz
-                            if self.layout.get("net_footer"):
-                                self.network_footer()
-
-                        elif mode == 2:
-                            self.main_process_layout()
-                            self.cpu_process_layout()
-                            self.sys_process_layout()
-                            self.ram_process_layout()
-                            self.network_process_layout()
-
-                        else:
-                            self.sysinfo_header()
-                            self.sysinfo_body_b1()
-                            self.sysinfo_body_b2()
-                            self.sysinfo_body_b3()
-                            self.sysinfo_body_b4()
-
-                            if self.layout.get("footer"):
-                                self.sysinfo_footer()
-
+                        if hasattr(self.disk, "d_update"):
+                            self.disk.d_update()
+                        if hasattr(self.network, "n_update"):
+                            self.network.n_update()
                     except Exception as e:
-                        # ÇÖKME ÖNLEYİCİ: Hata anında KeyError fırlatmasını engelliyoruz
-                        error_msg = f"⚠️ [bold red]Hata: {str(e)}[/]"
+                        error_msg = Text(f"Hata: {e}", style="bold orange1")
                         footer = self.layout.get("footer") or self.layout.get("net_footer")
                         if footer:
-                            footer.update(Panel(error_msg))
-                        else:
-                            # Eğer hiçbir footer yoksa programı kırma, sessizce devam et
-                            pass
+                            footer.update(self._panel(error_msg, "UYARI // HATA", "orange1"))
 
-                    time.sleep(0.05)
+                try:
+                    if mode == 1:
+                        self.network_header()
+                        self.network_body_b1()
+                        self.network_body_b2()
+                        self.network_body_b3()
+                        if self.layout.get("net_footer"):
+                            self.network_footer()
 
+                    elif mode == 2:
+                        self.main_process_layout()
+                        self.cpu_process_layout()
+                        self.sys_process_layout()
+                        self.ram_process_layout()
+                        self.network_process_layout()
+
+                    else:
+                        self.sysinfo_header()
+                        self.sysinfo_cpu_block()
+                        self.sysinfo_ram_block()
+                        self.sysinfo_disk_block()
+                        self.sysinfo_net_sys_block()
+                        self._apply_cmd_panel()
+                        if self.layout.get("footer"):
+                            self.sysinfo_footer()
+
+                except Exception as e:
+                    error_msg = Text(f"Hata: {e}", style="bold orange1")
+                    footer = self.layout.get("footer") or self.layout.get("net_footer")
+                    if footer:
+                        footer.update(self._panel(error_msg, "UYARI // HATA", "orange1"))
+
+                time.sleep(0.1)
 if __name__ == "__main__":
-    sys = System()
-    sys.run()
+    app = System()
+    app.run()
